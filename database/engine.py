@@ -29,13 +29,28 @@ def init_db():
     from . import models
     Base.metadata.create_all(engine)
 
+from sqlalchemy.dialects.postgresql import insert
+
 def psql_insert_do_nothing(table, conn, keys, data_iter):
     """
     Custom execution method for pandas to_sql().
     Utilizes PostgreSQL's native INSERT ... ON CONFLICT DO NOTHING,
     relying on the Primary Keys defined in models.py to ignore duplicate records.
+    Automatically filters out DataFrame columns not present in the database table.
     """
-    data = [dict(zip(keys, row)) for row in data_iter]
+    # Get the valid column names defined on the target SQLAlchemy table model
+    valid_columns = set(table.table.columns.keys())
+    
+    # Build filtered row dictionaries containing only columns that exist in the database
+    data = []
+    for row in data_iter:
+        row_dict = dict(zip(keys, row))
+        filtered_row = {k: v for k, v in row_dict.items() if k in valid_columns}
+        if filtered_row:
+            data.append(filtered_row)
+            
+    if not data:
+        return
     
     # Create the standard insert statement
     stmt = insert(table.table).values(data)
