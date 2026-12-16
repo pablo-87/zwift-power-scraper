@@ -40,6 +40,12 @@ def refresh_zwiftpower_cookies(env_path: str = ".env") -> bool:
     load_dotenv(env_path, override=True)
     username = os.getenv("ZWIFT_USER")
     password = os.getenv("ZWIFT_PASS")
+    
+    # Strip quotes from credentials if present
+    if username:
+        username = username.strip('\'"')
+    if password:
+        password = password.strip('\'"')
 
     if not username or not password:
         logger.error("ZWIFT_USER and ZWIFT_PASS must be configured in your .env file.")

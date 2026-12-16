@@ -14,8 +14,8 @@ from scripts.cookie_refresher import refresh_zwiftpower_cookies
 # Initialize logger globally for the main orchestrator
 logger = setup_logger(log_dir="logs", days_to_keep=30)
 
-def load_target_zids(filepath: str = "zids.txt") -> list[int]:
-    """Reads target IDs from a text file, filtering out empty lines."""
+def load_target_zids(filepath: str = "zwift-power-scraper/zids.txt") -> list[int]:
+    """Reads target IDs from a text file, filtering out empty lines."""      
     try:
         with open(filepath, 'r') as file:
             return [int(line.strip()) for line in file if line.strip()]

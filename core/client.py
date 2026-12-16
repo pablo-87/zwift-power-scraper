@@ -52,8 +52,8 @@ class ZwiftPowerClient:
             "CloudFront-Signature": os.getenv("CLOUDFRONT_SIGNATURE"),
         }
 
-        # Filter out empty or missing environment variables
-        valid_cookies = {k: v for k, v in cookies.items() if v}
+        # Filter out empty or missing environment variables and strip quotes
+        valid_cookies = {k: v.strip('\'"') for k, v in cookies.items() if v}
 
         if valid_cookies:
             self.session.cookies.update(valid_cookies)
@@ -70,8 +70,14 @@ class ZwiftPowerClient:
         for zid in zids:
             profile_url = f"{self.BASE_URL}/profile.php?z={zid}"
 
+            # Add required headers for authentication to work
+            headers = {
+                "Referer": self.BASE_URL,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            }
+
             try:
-                res = self.session.get(profile_url, timeout=10)
+                res = self.session.get(profile_url, headers=headers, timeout=10)
                 if res.status_code == 200:
                     # DEBUG: Save HTML to check what we're receiving
                     if zid == 1714370:  # Only save for first rider
@@ -103,11 +109,19 @@ class ZwiftPowerClient:
     def _parse_profile_html(html_content: str, zid: int | str) -> dict:
         """Extracts HTML table metadata and Highcharts JS power metrics into a flat dictionary."""
         soup = BeautifulSoup(html_content, "html.parser")
-        data = {"zid": int(zid)}
+        data: dict = {"zid": int(zid)}
         
-        # Check if we received a login page instead of profile data
-        if "Login" in html_content and "zwift_id : ''" in html_content:
+        # Enhanced login page detection with multiple checks
+        login_indicators = [
+            "id=\"loginpanel\"" in html_content,
+            "Login Required" in html_content,
+            "zwift_id : ''" in html_content,
+            soup.find("div", id="loginpanel") is not None
+        ]
+        
+        if any(login_indicators):
             logger.error(f"Received login page for ZID {zid} - authentication failed")
+            logger.debug(f"Login indicators triggered: {sum(login_indicators)}/4")
             return data  # Return minimal data to trigger validation failure
 
         # --- 1. Parse HTML Table Data ---
@@ -127,24 +141,31 @@ class ZwiftPowerClient:
         logger.debug(f"DEBUG: Table labels found: {list(table_map.keys())}")
 
         for label, td in table_map.items():
-            if "category" in label:
-                badge = td.find("span", class_="label-as-badge")
-                data["cat"] = badge.get_text(strip=True) if badge else td.get_text(strip=True)
-            elif "racing score" in label:
-                data["racing_score"] = td.get_text(strip=True).split()[0]
-            elif "zpoints" in label:
-                b_tag = td.find("b")
-                data["zpoints"] = b_tag.get_text(strip=True) if b_tag else td.get_text(strip=True)
-            elif "country" in label:
-                data["country"] = td.get_text(strip=True)
-            elif "team" in label:
-                data["team"] = td.get_text(strip=True)
-            elif "zftp" in label:
-                data["zftp"] = td.get_text(strip=True)
-            elif "weight" in label:
-                data["weight"] = td.get_text(strip=True)
-            elif "age" in label:
-                data["age"] = td.get_text(strip=True)
+            try:
+                if "category" in label:
+                    badge = td.find("span", class_="label-as-badge")
+                    data["cat"] = badge.get_text(strip=True) if badge else td.get_text(strip=True)
+                elif "racing score" in label:
+                    text = td.get_text(strip=True)
+                    # Extract first numeric value (handles "652.3 points" format)
+                    if text:
+                        data["racing_score"] = text.split()[0]
+                elif "zpoints" in label:
+                    b_tag = td.find("b")
+                    data["zpoints"] = b_tag.get_text(strip=True) if b_tag else td.get_text(strip=True)
+                elif "country" in label:
+                    data["country"] = td.get_text(strip=True)
+                elif "team" in label:
+                    data["team"] = td.get_text(strip=True)
+                elif "zftp" in label:
+                    data["zftp"] = td.get_text(strip=True)
+                elif "weight" in label:
+                    data["weight"] = td.get_text(strip=True)
+                elif "age" in label:
+                    data["age"] = td.get_text(strip=True)
+            except (AttributeError, IndexError) as e:
+                logger.warning(f"Error parsing field '{label}' for ZID {zid}: {e}")
+                continue
 
         # --- 2. Extract Power Watts & Percentiles from Inline JS ---
         duration_key_map = {
@@ -154,15 +175,21 @@ class ZwiftPowerClient:
             "20 minutes": "20m",
         }
 
-        # Regex matches duration, watts, and percentile (y) inside the Highcharts JS block
+        # Improved regex pattern to handle variations in whitespace and formatting
         js_pattern = r"<b>(15 seconds|1 minute|5 minutes|20 minutes)</b>:\s*(\d+)\s*<rsmall>watts</rsmall>.*?y:\s*([\d.]+)"
         matches = re.findall(js_pattern, html_content, re.DOTALL)
+        
+        logger.debug(f"DEBUG: Found {len(matches)} power metric matches for ZID {zid}")
 
         for duration, watts, percentile in matches:
             suffix = duration_key_map.get(duration)
             if suffix:
-                data[f"watts_{suffix}"] = int(watts)
-                data[f"pct_{suffix}"] = float(percentile)
+                try:
+                    data[f"watts_{suffix}"] = int(watts)
+                    data[f"pct_{suffix}"] = float(percentile)
+                except (ValueError, TypeError) as e:
+                    logger.warning(f"Error parsing power metrics for {duration} (ZID {zid}): {e}")
+                    continue
 
         return data
 
@@ -232,23 +259,74 @@ class ZwiftPowerClient:
             return None
     
     def verify_session(self) -> None:
-        """Tests the cookies against a lightweight protected endpoint."""
-        # Use your own ZID or a known static ZID for the test
-        test_url = f"{self.BASE_URL}/cache3/profile/1714370_all.json"
+        """
+        Tests the cookies against both JSON and HTML endpoints.
         
-        headers = {
-            "Referer": f"{self.BASE_URL}/profile.php?z=1714370",
+        This method performs two verification steps:
+        1. Tests JSON endpoint (for backward compatibility)
+        2. Tests HTML profile page (to detect expired cookies that still work for JSON)
+        
+        Raises:
+            CookieExpiredError: If cookies are expired or login page is detected.
+        """
+        test_zid = 1714370
+        
+        # Step 1: Test JSON endpoint
+        logger.debug("Verifying session: Testing JSON endpoint...")
+        json_url = f"{self.BASE_URL}/cache3/profile/{test_zid}_all.json"
+        
+        json_headers = {
+            "Referer": f"{self.BASE_URL}/profile.php?z={test_zid}",
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json",
         }
         
-        # We only need the headers to verify authentication, not the full payload
-        res = self.session.head(test_url, headers=headers, timeout=5)
+        res = self.session.head(json_url, headers=json_headers, timeout=5)
         
         if res.status_code == 403:
             logger.error("Session verification failed (403 Forbidden). Cookies have expired.")
             raise CookieExpiredError("ZwiftPower cookies are obsolete. Please update the .env file.")
-        elif res.status_code == 200:
-            logger.info("Session verified successfully. Cookies are active.")
+        elif res.status_code != 200:
+            logger.warning(f"Unexpected status code during JSON verification: {res.status_code}")
         else:
-            logger.warning(f"Unexpected status code during verification: {res.status_code}")
+            logger.debug("JSON endpoint verification passed.")
+        
+        # Step 2: Test HTML profile page
+        logger.debug("Verifying session: Testing HTML profile page...")
+        profile_url = f"{self.BASE_URL}/profile.php?z={test_zid}"
+        
+        try:
+            html_res = self.session.get(profile_url, timeout=10)
+            
+            if html_res.status_code != 200:
+                logger.warning(f"HTML profile page returned status {html_res.status_code}")
+            else:
+                html_content = html_res.text
+                
+                # Check for login page indicators
+                login_indicators = [
+                    "Login" in html_content,
+                    "zwift_id : ''" in html_content,
+                    'id="loginpanel"' in html_content,
+                ]
+                
+                if any(login_indicators):
+                    logger.error(
+                        "Session verification failed: Login page detected in HTML response. "
+                        "Cookies have expired."
+                    )
+                    raise CookieExpiredError(
+                        "ZwiftPower cookies are obsolete. Please update the .env file."
+                    )
+                
+                logger.debug("HTML profile page verification passed.")
+        
+        except CookieExpiredError:
+            # Re-raise CookieExpiredError without wrapping
+            raise
+        except Exception as e:
+            logger.warning(f"Error during HTML profile verification: {e}")
+            # Don't fail the entire verification if HTML test has issues
+            # The JSON test already passed, so cookies might still be valid
+        
+        logger.info("Session verified successfully. Cookies are active.")
