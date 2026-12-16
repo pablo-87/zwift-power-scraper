@@ -31,6 +31,7 @@ def verify_authentication(client: ZwiftPowerClient) -> None:
         logger.warning("Expired cookies detected. Executing auto-refresh...")
         if refresh_zwiftpower_cookies(".env"):
             load_dotenv(".env", override=True)
+            client.session.cookies.clear()  # Clear old expired cookies before reloading
             client.authenticate()
             client.verify_session()
         else:

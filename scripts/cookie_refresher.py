@@ -110,10 +110,12 @@ def refresh_zwiftpower_cookies(env_path: str = ".env") -> bool:
             logger.info("Waiting for authentication redirect back to ZwiftPower...")
             page.wait_for_url("https://zwiftpower.com/**", timeout=30000)
 
-            # 4. Force CloudFront to issue tokens
+            # 4. Force CloudFront to issue tokens by navigating to an authenticated page
             logger.info("Establishing CloudFront CDN session tokens...")
             page.goto("https://zwiftpower.com/profile.php", wait_until="domcontentloaded")
-            page.goto("https://zwiftpower.com/cache3/profile/1714370_all.json", wait_until="domcontentloaded")
+            # Note: Removed JSON endpoint navigation as it triggers download instead of rendering,
+            # causing "Download is starting" error. The profile.php navigation is sufficient
+            # to establish CloudFront session and obtain all required cookies.
 
             # Extract Cookies
             all_cookies = context.cookies()
